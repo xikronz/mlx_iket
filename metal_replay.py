@@ -124,7 +124,27 @@ def replay_facts(profile: Path) -> dict:
                      if type(item.get("mappedAddress")) is int and type(item.get("mappedSize")) is int and item["mappedSize"] > 0})
     facts["compute_dispatches"] = len({item.get("drawCallIndex") for item in compute})
     facts["compute_shader_ranges"] = [[hex(begin), hex(end)] for begin, end in ranges]
+    facts["raw_trace"] = _raw_trace_setup(profile, [_unarchive(entry) for entry in archive.get("APSData", [])[-4:]])
     return facts
+
+
+def _raw_trace_setup(profile: Path, entries: list) -> str | None:
+    """The raw per-core trace's parser settings, GEN:VARIANT:REVISION:PULSE:ERA:COUNT, or None if the replay does not
+    describe them. Variant and revision codes follow Xcode's own reading of the replay's GPU description."""
+    for entry in reversed(entries):
+        gpu, kicks, options = (entry.get(key) or {} for key in ("Configuration Variables", "Kick State Trigger Options", "APS Options"))
+        generation, variant, revision = gpu.get("gpu_gen"), gpu.get("gpu_var"), gpu.get("gpu_rev")
+        pulse, count, era = kicks.get("PulsePeriod"), kicks.get("CountPeriod"), options.get("SystemTimePeriod")
+        if not (all(type(value) is int and value > 0 for value in (generation, pulse, count, era))
+                and isinstance(variant, str) and len(variant) == 1 and isinstance(revision, str)):
+            continue
+        if not any(profile.glob("Profiling_f_*.raw")):
+            return None
+        letter, step = revision[:1].lower(), revision[1:2]
+        code = ord(step) - 47 + 2 * (ord(letter) - 97) if letter in "abc" and letter and step.isdigit() else 1
+        variants = {"a": 2, "c": 6, "d": 7, "m": 1, "p": 3, "s": 5}
+        return f"{generation}:{variants.get(variant.lower(), 4)}:{code}:{pulse}:{era}:{count}"
+    return None
 
 
 def decode_generic(profile: Path, output: Path, *, xcode: Path | None = None, groups_per_core: int = 4,
@@ -169,6 +189,8 @@ def decode_generic(profile: Path, output: Path, *, xcode: Path | None = None, gr
             command += ["--pc-range", f"{begin}:{end}"]
         if cores:
             command += ["--cores", cores]
+        if facts.get("raw_trace"):
+            command += ["--events", facts["raw_trace"]]
         _run_logged(command, decoded / "decode.log", environment, stage="Reading the replay's SIMD groups", timeout=3600)
         if not (decoded / "groups.jsonl").is_file() or not (decoded / "trace.json").is_file():
             raise RuntimeError("The replay reader wrote no SIMD-group histories.")

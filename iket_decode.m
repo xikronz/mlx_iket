@@ -4,15 +4,17 @@
 #import <dlfcn.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <math.h>
 
 // Reads an Xcode GPU replay (.gpuprofiler_raw) through Xcode's private shader-profiler framework. Writes:
 //   trace.json     replay facts and record layouts
 //   cliques.bin    every SIMD group: core, times, entry PC, threadgroup position, simdgroup index
-//   groups.jsonl   sampled groups: spans, per-instruction retire and blocked time, retirement lane
+//   groups.jsonl   sampled groups: spans, per-instruction retire and blocked time, retirement lane, stall sites
 //   labels.json    span labels
 //   binaries.json  instruction facts and debug tables
 //   counters.json  GPU-wide counter series
 // --windows adds the raw instruction trace (windows.bin, patterns.json).
+// --events GEN:VARIANT:REVISION:PULSE:ERA:COUNT times groups from the raw per-core trace (see "raw trace events").
 
 @interface NSObject (IKETReader)
 + (id)dataFromArchivedDataURL:(NSURL *)url;
@@ -153,7 +155,7 @@ typedef struct {
 typedef uint64_t (*ArrayGetter)(void *, void *, uint64_t, uint64_t);
 typedef uint64_t (*TraceCount)(void *, uint64_t);
 typedef uint64_t (*TraceGetter)(void *, uint64_t, void *, uint64_t, uint64_t);
-enum { REASONS = 16, NO_REASON = 255 };
+enum { REASONS = 16, GROUP_START = 254, NO_REASON = 255 };  // GROUP_START: nothing came before
 
 static struct {
     BOOL wanted; NSString *problem, *directory;
@@ -165,10 +167,10 @@ static struct {
     void (*parserDestroy)(void *);
     void *(*parse)(void *, const void *, uint64_t, int, int *);
     void (*dataDestroy)(void *);
-    uint64_t (*cliqueCount)(void *), (*pulseCountOf)(void *);
-    ArrayGetter cliqueStart, cliqueEnd, cliqueTrace, pulses;
-    TraceCount advanceCount, stampCount, eventCount;
-    TraceGetter advances, reasons, stamps, events;
+    uint64_t (*cliqueCount)(void *), (*pulseCountOf)(void *), (*syncCountOf)(void *);
+    ArrayGetter cliqueStart, cliqueEnd, cliqueTrace, pulses, syncs;
+    TraceCount advanceCount, stampCount, eventCount, entryCount;
+    TraceGetter advances, reasons, stamps, events, entries;
     const char *(*reasonName)(uint32_t);
     // the core being read
     uint32_t core, groupCount; BOOL coreOK; void *parser, *data; NSData *file;
@@ -186,6 +188,10 @@ static BOOL rawSymbols(void *library) {
         { &raw.cliqueEnd, "agxps_aps_profile_data_get_work_clique_end" },
         { &raw.cliqueTrace, "agxps_aps_profile_data_get_work_clique_instruction_trace" },
         { &raw.pulses, "agxps_aps_profile_data_get_usc_timestamps" },
+        { &raw.syncCountOf, "agxps_aps_profile_data_get_system_timestamps_num" },
+        { &raw.syncs, "agxps_aps_profile_data_get_system_timestamps" },
+        { &raw.entryCount, "agxps_aps_clique_instruction_trace_get_init_pcs_num" },
+        { &raw.entries, "agxps_aps_clique_instruction_trace_get_init_pcs" },
         { &raw.advanceCount, "agxps_aps_clique_instruction_trace_get_pc_advances_num" },
         { &raw.stampCount, "agxps_aps_clique_instruction_trace_get_timestamp_references_num" },
         { &raw.eventCount, "agxps_aps_clique_instruction_trace_get_execution_events_num" },
@@ -224,24 +230,32 @@ static uint64_t rawInstructions(uint64_t trace) {
 
 typedef struct { uint64_t begin, end, pc; uint32_t core, group, instructions, position, dispatch, encoder; BOOL ok; } GroupFacts;
 
-// Parse one core's raw trace and pair its groups with Xcode's. Xcode lists a core's groups in the trace's order
-// with other shaders' groups in between: pair in order by instruction count, then require the times to agree.
+static BOOL coreFailed(NSString *why) {  // keeps the first core's reason
+    if (!raw.problem) raw.problem = [NSString stringWithFormat:@"core %u: %@", raw.core, why];
+    return NO;
+}
+
+// Parse one core's raw trace and pair its groups with Xcode's. Xcode lists fewer groups than the trace has (it
+// hides some shaders) but keeps the trace's order: pair the groups of each shader entry address in order when
+// both sides have as many, with equal instruction counts. Then check the start times against the trace's
+// system-time sync points, which keep running when the GPU clock stops.
 static BOOL loadCore(uint32_t core, const GroupFacts *groups, uint32_t groupCount) {
     if (raw.core == core) return raw.coreOK;
     unloadCore();
     raw.core = core; raw.groupCount = groupCount;
     NSString *path = [raw.directory stringByAppendingPathComponent:[NSString stringWithFormat:@"Profiling_f_%u.raw", core]];
     raw.file = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:NULL];
-    if (!raw.file.length) return NO;
+    if (!raw.file.length) return coreFailed(@"its raw trace file is missing");
     ParserSetup setup = raw.setup();
     setup.gpu = raw.gpu; setup.pulse = raw.pulse; setup.era = raw.era; setup.count = raw.count;
     raw.parser = raw.parserCreate(&setup);
     int error = 0;
     raw.data = raw.parser ? raw.parse(raw.parser, raw.file.bytes, raw.file.length, 1, &error) : NULL;
-    if (!raw.data || error) return NO;
+    if (!raw.data || error) return coreFailed(@"the parser rejected its raw trace");
     raw.cliques = raw.cliqueCount(raw.data);
     raw.pulseCount = raw.pulseCountOf(raw.data);
-    if (!raw.cliques || !raw.pulseCount || raw.cliques > UINT32_MAX) return NO;
+    uint64_t syncCount = raw.syncCountOf(raw.data);
+    if (!raw.cliques || !raw.pulseCount || raw.cliques > UINT32_MAX) return coreFailed(@"its raw trace has no groups");
     raw.starts = calloc(raw.cliques, 8); raw.ends = calloc(raw.cliques, 8); raw.traces = calloc(raw.cliques, 8);
     raw.pulseTimes = calloc(raw.pulseCount, 8);
     raw.rawOf = malloc((groupCount + 1) * sizeof(uint32_t));
@@ -249,35 +263,59 @@ static BOOL loadCore(uint32_t core, const GroupFacts *groups, uint32_t groupCoun
     raw.cliqueEnd(raw.data, raw.ends, 0, raw.cliques);
     raw.cliqueTrace(raw.data, raw.traces, 0, raw.cliques);
     raw.pulses(raw.data, raw.pulseTimes, 0, raw.pulseCount);
-    uint64_t next = 0, pending = rawInstructions(raw.traces[0]);
-    double ns = 0, cycles = 0;
+
+    NSMutableDictionary<NSNumber *, NSMutableArray<NSNumber *> *> *rawByEntry = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSNumber *, NSMutableArray<NSNumber *> *> *groupsByEntry = [NSMutableDictionary dictionary];
+    for (uint64_t r = 0; r < raw.cliques; r++) {
+        uint64_t entry = 0;
+        if ((raw.starts[r] >> 32) >= raw.pulseCount || (raw.ends[r] >> 32) >= raw.pulseCount) continue;
+        if (!raw.entryCount(raw.data, raw.traces[r]) || !raw.entries(raw.data, raw.traces[r], &entry, 0, 1)) continue;
+        if (!rawByEntry[@(entry)]) rawByEntry[@(entry)] = [NSMutableArray array];
+        [rawByEntry[@(entry)] addObject:@(r)];
+    }
     for (uint32_t g = 0; g < groupCount; g++) {
         raw.rawOf[g] = NONE;
-        if (next == raw.cliques || !groups[g].ok || groups[g].instructions != pending) continue;
-        uint64_t from = raw.starts[next] >> 32, to = raw.ends[next] >> 32;
-        if (from >= raw.pulseCount || to >= raw.pulseCount || to < from) return NO;
-        raw.rawOf[g] = (uint32_t)next;
-        ns += (double)(groups[g].end - groups[g].begin);
-        cycles += (double)(raw.pulseTimes[to] - raw.pulseTimes[from]);
-        if (++next < raw.cliques) pending = rawInstructions(raw.traces[next]);
+        if (!groups[g].ok || !groups[g].instructions) continue;
+        if (!groupsByEntry[@(groups[g].pc)]) groupsByEntry[@(groups[g].pc)] = [NSMutableArray array];
+        [groupsByEntry[@(groups[g].pc)] addObject:@(g)];
     }
-    if (next != raw.cliques || cycles <= 0 || ns <= 0) return NO;
-    double rate = ns / cycles, slack = 3 * raw.pulse * rate;
-    uint32_t previous = NONE;
-    for (uint32_t g = 0; g < groupCount; g++) {  // lifetimes, and the spacing of consecutive starts
-        uint32_t r = raw.rawOf[g];
-        if (r == NONE) continue;
-        double life = (double)(raw.pulseTimes[raw.ends[r] >> 32] - raw.pulseTimes[raw.starts[r] >> 32]) * rate;
-        double seen = (double)(groups[g].end - groups[g].begin);
-        if (fabs(life - seen) > slack + 0.001 * seen) return NO;
-        if (previous != NONE) {
-            uint32_t p = raw.rawOf[previous];
-            double apart = ((double)raw.pulseTimes[raw.starts[r] >> 32] - (double)raw.pulseTimes[raw.starts[p] >> 32]) * rate;
-            double seenApart = (double)groups[g].begin - (double)groups[previous].begin;
-            if (fabs(apart - seenApart) > slack + 0.001 * fabs(seenApart)) return NO;
+    uint64_t paired = 0;
+    for (NSNumber *entry in groupsByEntry) {
+        NSArray<NSNumber *> *mine = groupsByEntry[entry], *theirs = rawByEntry[entry];
+        if (mine.count != theirs.count) continue;
+        BOOL same = YES;
+        for (NSUInteger i = 0; same && i < mine.count; i++) {
+            same = groups[mine[i].unsignedIntValue].instructions == rawInstructions(raw.traces[theirs[i].unsignedLongLongValue]);
         }
-        previous = g;
+        if (!same) continue;
+        for (NSUInteger i = 0; i < mine.count; i++) raw.rawOf[mine[i].unsignedIntValue] = theirs[i].unsignedIntValue;
+        paired += mine.count;
     }
+    if (!paired) return coreFailed(@"no group pairs with a raw group by entry address and instruction count");
+
+    uint64_t *syncTimes = calloc(syncCount + 1, 8);
+    raw.syncs(raw.data, syncTimes, 0, syncCount);
+    uint32_t earliest = NONE, latest = NONE;
+    uint64_t low = UINT64_MAX, high = 0;
+    BOOL ok = YES;
+    for (uint32_t g = 0; ok && g < groupCount; g++) {
+        if (raw.rawOf[g] == NONE) continue;
+        uint64_t index = raw.starts[raw.rawOf[g]] & UINT32_MAX;
+        ok = index < syncCount;
+        if (ok && syncTimes[index] < low) { low = syncTimes[index]; earliest = g; }
+        if (ok && syncTimes[index] >= high) { high = syncTimes[index]; latest = g; }
+    }
+    if (ok && high > low) {
+        double perTick = ((double)groups[latest].begin - (double)groups[earliest].begin) / (double)(high - low);
+        double slack = 3 * raw.era * perTick;
+        for (uint32_t g = 0; ok && g < groupCount; g++) {
+            if (raw.rawOf[g] == NONE) continue;
+            double expected = (double)groups[earliest].begin + (double)(syncTimes[raw.starts[raw.rawOf[g]] & UINT32_MAX] - low) * perTick;
+            ok = perTick > 0 && fabs((double)groups[g].begin - expected) <= slack;
+        }
+    }
+    free(syncTimes);
+    if (!ok) return coreFailed(@"paired groups start at different times in the raw trace and in Xcode's list");
     return raw.coreOK = YES;
 }
 
@@ -385,6 +423,7 @@ typedef struct {
     uint32_t topBinary, topInstruction;  // run that retired most
     uint32_t nextBinary, nextInstruction;  // first instruction retired after the blocked time
     double topWeight, blockedWeight;
+    uint8_t cause;  // blocked stretch: reason of the advance before it (NO_REASON without raw events)
 } Segment;
 
 static Segment *segments; static size_t segmentCount, segmentCapacity;
@@ -394,11 +433,25 @@ static void addSegment(Segment segment) {
     segments[segmentCount++] = segment;
 }
 
+// Blocked stretches by site: reason, last instruction retired before, first retired after -> [count, ns].
+static NSMutableDictionary<NSString *, NSMutableArray<NSNumber *> *> *sites;
+
+static void addSite(uint8_t cause, const Run *before, const Run *after, double gap) {
+    NSString *key = [NSString stringWithFormat:@"%u %d %d %u %u", cause, before ? (int)before->binary : -1,
+                     before ? (int)(before->start + before->length - 1) : -1, after->binary, after->start];
+    NSMutableArray<NSNumber *> *site = sites[key];
+    if (!site) sites[key] = site = [@[ @0, @0.0 ] mutableCopy];
+    site[0] = @(site[0].unsignedLongLongValue + 1);
+    site[1] = @(site[1].doubleValue + gap);
+}
+
 // One pass over the trace. A window that retired instructions counts as retiring for its whole length;
-// the rest of the lifetime is blocked time, charged to the instruction that retired next.
-static void aggregate(uint64_t begin, uint64_t end, double *retireTotal, double *tailBlocked) {
+// the rest of the lifetime is blocked time, charged to the instruction that retired next. `lead`: per packet,
+// the reason of the advance before it (NULL without raw events).
+static void aggregate(uint64_t begin, uint64_t end, const uint8_t *lead, double *retireTotal, double *tailBlocked) {
     segmentCount = 0;
     resetTallies();
+    [sites removeAllObjects];
     uint64_t previousEnd = begin;
     *retireTotal = 0;
     for (size_t p = 0; p < packetCount; p++) {
@@ -406,10 +459,11 @@ static void aggregate(uint64_t begin, uint64_t end, double *retireTotal, double 
         uint64_t ts = packets[p].ts, next = packets[p].next;
         if (ts > previousEnd) {
             double gap = (double)(ts - previousEnd);
-            Segment blocked = { previousEnd, ts, 0, 0, 0, NONE, NONE, NONE, NONE, 0, gap };
+            Segment blocked = { previousEnd, ts, 0, 0, 0, NONE, NONE, NONE, NONE, 0, gap, lead ? lead[p] : NO_REASON };
             if (first < stop) {
                 blocked.nextBinary = runs[first].binary; blocked.nextInstruction = runs[first].start;
                 tallyFor(runs[first].binary, runs[first].start)->blocked[runs[first].start] += gap;
+                if (lead) addSite(lead[p], first ? &runs[first - 1] : NULL, &runs[first], gap);
             }
             addSegment(blocked);
             previousEnd = ts;
@@ -418,7 +472,7 @@ static void aggregate(uint64_t begin, uint64_t end, double *retireTotal, double 
         double dt = to > from ? (double)(to - from) : 0;
         uint64_t total = 0;
         for (size_t r = first; r < stop; r++) total += (uint64_t)runs[r].length * runs[r].hits;
-        Segment window = { from, to > from ? to : from, dt, packets[p].count, 1, NONE, NONE, NONE, NONE, 0, 0 };
+        Segment window = { from, to > from ? to : from, dt, packets[p].count, 1, NONE, NONE, NONE, NONE, 0, 0, NO_REASON };
         for (size_t r = first; r < stop; r++) {
             Tally *tally = tallyFor(runs[r].binary, runs[r].start + runs[r].length - 1);
             double each = total ? dt * runs[r].hits / (double)total : 0;
@@ -434,7 +488,7 @@ static void aggregate(uint64_t begin, uint64_t end, double *retireTotal, double 
         if (to > previousEnd) previousEnd = to;
     }
     *tailBlocked = end > previousEnd ? (double)(end - previousEnd) : 0;
-    if (end > previousEnd) addSegment((Segment){ previousEnd, end, 0, 0, 0, NONE, NONE, NONE, NONE, 0, *tailBlocked });
+    if (end > previousEnd) addSegment((Segment){ previousEnd, end, 0, 0, 0, NONE, NONE, NONE, NONE, 0, *tailBlocked, NO_REASON });
 }
 
 // Merge the lane into `limit` equal buckets.
@@ -446,6 +500,7 @@ static BOOL coarsen(uint64_t begin, uint64_t end, size_t limit) {
         out[b].start = begin + (uint64_t)(b * width);
         out[b].end = b + 1 == limit ? end : begin + (uint64_t)((b + 1) * width);
         out[b].topBinary = out[b].topInstruction = out[b].nextBinary = out[b].nextInstruction = NONE;
+        out[b].cause = NO_REASON;
     }
     for (size_t i = 0; i < segmentCount; i++) {  // split across the buckets it overlaps
         Segment *s = &segments[i];
@@ -468,12 +523,194 @@ static BOOL coarsen(uint64_t begin, uint64_t end, size_t limit) {
             }
             if (blocked > bucket->blockedWeight) {
                 bucket->blockedWeight = blocked; bucket->nextBinary = s->nextBinary; bucket->nextInstruction = s->nextInstruction;
+                bucket->cause = s->cause;
             }
         }
     }
     free(segments);
     segments = out; segmentCount = segmentCapacity = limit;
     return YES;
+}
+
+// ---- re-timing a group from its raw events
+
+static Packet *xcodePackets; static uint64_t *xcodeLow, *xcodeHigh; static size_t xcodeCount, xcodeCapacity;
+static uint8_t *leadReason; static size_t leadCapacity;
+static uint64_t reasonCounts[REASONS];
+
+typedef struct { uint64_t pulse, instructions; double ns, rate; BOOL known; } Stamp;  // rate: ns per GPU cycle there
+typedef struct { uint64_t low, high; uint32_t count, stamp; uint8_t reason; BOOL heartbeat; } Advance;
+
+// Replace Xcode's windows (packets, runs) with one packet per pulse window built from the group's raw events,
+// and keep Xcode's windows with their corrected times for moveSpans. NO leaves everything as Xcode gave it.
+static int byValue(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y;
+}
+
+static BOOL retime(const GroupFacts *facts, uint64_t *end) {
+    uint32_t r = facts->group < raw.groupCount ? raw.rawOf[facts->group] : NONE;
+    if (r == NONE || !packetCount) return NO;
+    uint64_t trace = raw.traces[r];
+    uint64_t advanceCount = raw.advanceCount(raw.data, trace), stampCount = raw.stampCount(raw.data, trace);
+    uint64_t eventCount = raw.eventCount(raw.data, trace), instructions = 0;
+    for (size_t i = 0; i < runCount; i++) {
+        if (runs[i].hits != 1) return NO;
+        instructions += runs[i].length;
+    }
+    if (!advanceCount || !stampCount || advanceCount > UINT32_MAX || stampCount > UINT32_MAX) return NO;
+    uint16_t *counts = malloc(advanceCount * sizeof(uint16_t));
+    uint8_t *reasons = malloc(advanceCount), *codes = calloc(eventCount / 4 + 2, 1);
+    uint64_t *references = malloc(stampCount * sizeof(uint64_t));
+    Stamp *stamps = calloc(stampCount, sizeof(Stamp));
+    double *rates = malloc(stampCount * sizeof(double));
+    Advance *advances = malloc(advanceCount * sizeof(Advance));
+    Packet *newPackets = malloc(advanceCount * sizeof(Packet));
+    uint64_t *packetStart = malloc((advanceCount + 1) * sizeof(uint64_t)), *packetLow = malloc(advanceCount * sizeof(uint64_t));
+    uint8_t *newLead = malloc(advanceCount);
+    Run *newRuns = malloc((runCount + advanceCount) * sizeof(Run));
+    BOOL ok = NO;
+    raw.advances(raw.data, trace, counts, 0, advanceCount);
+    raw.reasons(raw.data, trace, reasons, 0, advanceCount);
+    raw.stamps(raw.data, trace, references, 0, stampCount);
+    raw.events(raw.data, trace, codes, 0, (eventCount + 3) / 4);
+
+    // events -> advances, each under its timestamp
+    uint64_t a = 0, t = 0, total = 0;
+    BOOL fresh = NO, valid = YES;
+    for (uint64_t e = 0; valid && e < eventCount; e++) {
+        uint8_t code = (codes[e / 4] >> ((e % 4) * 2)) & 3;
+        if (code == 2) {
+            valid = t < stampCount && (references[t] >> 32) < raw.pulseCount;
+            if (valid) { stamps[t].pulse = references[t] >> 32; t++; fresh = YES; }
+        } else if (code == 0) {
+            valid = t && a < advanceCount && reasons[a] < REASONS;
+            if (valid) {
+                advances[a] = (Advance){ 0, 0, counts[a], (uint32_t)(t - 1), reasons[a], fresh && reasons[a] == 0 };
+                stamps[t - 1].instructions += counts[a];
+                total += counts[a++];
+                fresh = NO;
+            }
+        } else if (code == 3) {
+            valid = NO;
+        }
+    }
+    if (!valid || a != advanceCount || t != stampCount || total != instructions) goto done;
+
+    // Xcode's window for a timestamp's instructions starts at the group's previous timestamp and lasts one pulse:
+    // that gives the timestamp's time and the clock rate there. The GPU clock can change speed, so no rate is
+    // carried across a group.
+    size_t q = 0, rated = 0;
+    for (uint64_t s = 0; s < stampCount; s++) {
+        if (!stamps[s].instructions) continue;
+        if (q == packetCount) goto done;
+        uint64_t ts = packets[q].ts, length = packets[q].next - ts, got = 0;
+        while (q < packetCount && got < stamps[s].instructions && packets[q].ts == ts) got += packets[q++].count;
+        if (got != stamps[s].instructions) goto done;
+        Stamp *anchor = &stamps[s ? s - 1 : 0];
+        if (anchor->known) continue;
+        uint64_t pulse = anchor->pulse, width = pulse + 1 < raw.pulseCount ? raw.pulseTimes[pulse + 1] - raw.pulseTimes[pulse] : 0;
+        if (!width || width > 4 * (uint64_t)raw.pulse) width = raw.pulse;
+        *anchor = (Stamp){ anchor->pulse, anchor->instructions, (double)ts, (double)length / (double)width, YES };
+        rates[rated++] = anchor->rate;
+    }
+    if (q != packetCount || !rated) goto done;
+    qsort(rates, rated, sizeof(double), byValue);
+    double typical = rates[rated / 2];
+    if (!(typical > 0)) goto done;
+    Stamp *last = &stamps[stampCount - 1];
+    if (!last->known && facts->ok) *last = (Stamp){ last->pulse, last->instructions, (double)facts->end, typical, YES };
+    int64_t near = -1;
+    for (uint64_t s = 0; s < stampCount && near < 0; s++) if (stamps[s].known) near = (int64_t)s;
+    for (uint64_t s = 0; s < stampCount; s++) {
+        Stamp *stamp = &stamps[s];
+        if (stamp->known) {
+            if (!(stamp->rate > typical / 2 && stamp->rate < typical * 2)) stamp->rate = typical;
+            near = (int64_t)s;
+            continue;
+        }
+        // the few timestamps Xcode shows no window for: from the nearest one it does
+        stamp->rate = stamps[near].rate;
+        stamp->ns = stamps[near].ns + ((double)raw.pulseTimes[stamp->pulse] - (double)raw.pulseTimes[stamps[near].pulse]) * stamp->rate;
+    }
+
+    // each advance's pulse window, in ns
+    for (uint64_t i = 0; i < advanceCount; i++) {
+        Stamp *stamp = &stamps[advances[i].stamp];
+        uint64_t pulse = stamp->pulse, at = raw.pulseTimes[pulse], from, to;
+        if (advances[i].heartbeat) { from = pulse ? raw.pulseTimes[pulse - 1] : at - raw.pulse; to = at; }
+        else { from = at; to = pulse + 1 < raw.pulseCount ? raw.pulseTimes[pulse + 1] : at + raw.pulse; }
+        if (to <= from || to - from > raw.pulse) {  // a break in the pulse train: one pulse at most
+            if (advances[i].heartbeat) from = at - raw.pulse; else to = at + raw.pulse;
+        }
+        double low = stamp->ns + ((double)from - (double)at) * stamp->rate, high = stamp->ns + ((double)to - (double)at) * stamp->rate;
+        advances[i].low = low > 0 ? (uint64_t)llround(low) : 0;
+        advances[i].high = (uint64_t)llround(high > low + 1 ? high : low + 1);
+        packetLow[i] = from;  // reused below as the window's identity
+    }
+
+    // One packet per window; runs split at the window boundaries. The GPU clock can stop between two pulses, so
+    // advances share a packet only if their windows also overlap in time.
+    size_t packetsMade = 0, runsMade = 0, run = 0;
+    uint32_t used = 0;
+    uint64_t position = 0, currentWindow = UINT64_MAX;
+    uint8_t previous = GROUP_START;
+    memset(reasonCounts, 0, sizeof reasonCounts);
+    for (uint64_t i = 0; i < advanceCount; i++) {
+        if (!packetsMade || packetLow[i] != currentWindow || advances[i].low >= newPackets[packetsMade - 1].next) {
+            currentWindow = packetLow[i];
+            newPackets[packetsMade] = (Packet){ advances[i].low, advances[i].high, 0, (uint32_t)runsMade };
+            newLead[packetsMade] = previous;
+            packetStart[packetsMade++] = position;
+        }
+        Packet *packet = &newPackets[packetsMade - 1];
+        if (advances[i].high > packet->next) packet->next = advances[i].high;
+        uint32_t need = advances[i].count;
+        packet->count += need;
+        while (need) {
+            Run *source = &runs[run];
+            uint32_t take = source->length - used < need ? source->length - used : need;
+            Run *tail = runsMade > packet->firstRun ? &newRuns[runsMade - 1] : NULL;
+            if (tail && tail->binary == source->binary && tail->start + tail->length == source->start + used) tail->length += take;
+            else newRuns[runsMade++] = (Run){ source->start + used, take, 1, source->binary };
+            used += take; need -= take; position += take;
+            if (used == source->length) { run++; used = 0; }
+        }
+        reasonCounts[advances[i].reason]++;
+        previous = advances[i].reason;
+    }
+    packetStart[packetsMade] = position;
+
+    // Xcode's windows, with the corrected time of their first and last instruction
+    while (xcodeCapacity < packetCount) {
+        xcodeCapacity = xcodeCapacity ? xcodeCapacity * 2 : 4096;
+        xcodePackets = realloc(xcodePackets, xcodeCapacity * sizeof(Packet));
+        xcodeLow = realloc(xcodeLow, xcodeCapacity * sizeof(uint64_t));
+        xcodeHigh = realloc(xcodeHigh, xcodeCapacity * sizeof(uint64_t));
+    }
+    memcpy(xcodePackets, packets, packetCount * sizeof(Packet));
+    xcodeCount = packetCount;
+    uint64_t at = 0; size_t w = 0;
+    for (size_t k = 0; k < xcodeCount; k++) {
+        while (w + 1 < packetsMade && packetStart[w + 1] <= at) w++;
+        xcodeLow[k] = newPackets[w].ts;
+        at += xcodePackets[k].count;
+        while (w + 1 < packetsMade && packetStart[w + 1] < at) w++;
+        xcodeHigh[k] = newPackets[w].next;
+    }
+
+    while (packetCapacity < packetsMade) packets = grow(packets, &packetCapacity, sizeof(Packet));
+    while (runCapacity < runsMade) runs = grow(runs, &runCapacity, sizeof(Run));
+    while (leadCapacity < packetsMade) leadReason = grow(leadReason, &leadCapacity, 1);
+    memcpy(packets, newPackets, packetsMade * sizeof(Packet)); packetCount = packetsMade;
+    memcpy(runs, newRuns, runsMade * sizeof(Run)); runCount = runsMade;
+    memcpy(leadReason, newLead, packetsMade);
+    if (packets[packetCount - 1].next > *end) *end = packets[packetCount - 1].next;
+    ok = YES;
+done:
+    free(counts); free(reasons); free(codes); free(references); free(stamps); free(rates); free(advances);
+    free(newPackets); free(packetStart); free(packetLow); free(newLead); free(newRuns);
+    return ok;
 }
 
 // ---- function and loop spans
@@ -536,6 +773,22 @@ static void collectSpans(id node, int depth) {
     }
     if (depth < 400 && [node respondsToSelector:@selector(children)]) {
         for (id child in [node children]) collectSpans(child, childDepth);
+    }
+}
+
+// Xcode's spans start on its window starts and end on its window ends: move both to the corrected times.
+static void moveSpans(uint64_t begin, uint64_t finish) {
+    for (size_t i = 0; i < spanCount; i++) {
+        size_t low = 0, high = xcodeCount;
+        while (low < high) { size_t mid = (low + high) / 2; if (xcodePackets[mid].ts < spans[i].start) low = mid + 1; else high = mid; }
+        uint64_t start = xcodeLow[low < xcodeCount ? low : xcodeCount - 1];
+        low = 0; high = xcodeCount;
+        while (low < high) { size_t mid = (low + high) / 2; if (xcodePackets[mid].next <= spans[i].end) low = mid + 1; else high = mid; }
+        uint64_t end = low ? xcodeHigh[low - 1] : xcodeLow[0];
+        if (start < begin) start = begin;
+        if (end > finish) end = finish;
+        spans[i].start = start;
+        spans[i].end = end > start ? end : start;
     }
 }
 
@@ -683,7 +936,8 @@ int main(int argc, const char *argv[]) {
         if (argc < 4) {
             return fail(@"Usage: iket_decode PROFILE.gpuprofiler_raw OUTPUT_DIR Xcode.app [--pc-range BEGIN:END ...] "
                         @"[--groups-per-core N] [--max-groups N] [--cores A,B,...] [--lane-segments N] "
-                        @"[--max-spans N] [--markers TEXT] [--windows] [--no-table]");
+                        @"[--max-spans N] [--markers TEXT] [--windows] [--no-table] "
+                        @"[--events GEN:VARIANT:REVISION:PULSE:ERA:COUNT]");
         }
         // Address ranges of the shaders to decode. Driver helper shaders have no debug tables.
         uint64_t perCore = 4, maxGroups = 4000, laneSegments = 2000, maxSpans = 4000;
@@ -697,6 +951,19 @@ int main(int argc, const char *argv[]) {
             if (i + 1 >= argc) return fail([NSString stringWithFormat:@"%@ needs a value", option]);
             const char *value = argv[++i];
             if ([option isEqualToString:@"--markers"]) { markerText = @(value); continue; }
+            if ([option isEqualToString:@"--events"]) {
+                uint32_t *fields[] = { &raw.gen, &raw.variant, &raw.revision, &raw.pulse, &raw.era, &raw.count };
+                NSArray<NSString *> *parts = [@(value) componentsSeparatedByString:@":"];
+                uint64_t number;
+                if (parts.count != 6) return fail([NSString stringWithFormat:@"Malformed --events %s", value]);
+                for (int k = 0; k < 6; k++) {
+                    if (!readNumber(parts[k].UTF8String, &number) || number > UINT32_MAX) return fail([NSString stringWithFormat:@"Malformed --events %s", value]);
+                    *fields[k] = (uint32_t)number;
+                }
+                if (!raw.pulse) return fail(@"--events needs a pulse period");
+                raw.wanted = YES;
+                continue;
+            }
             if ([option isEqualToString:@"--cores"]) {
                 onlyCores = [NSMutableSet set];
                 for (NSString *core in [@(value) componentsSeparatedByString:@","]) [onlyCores addObject:@(core.intValue)];
@@ -757,6 +1024,10 @@ int main(int argc, const char *argv[]) {
         }
         Class tapped = tappedHistoryClass(historyClass);
         if (!tapped) return fail(@"This Xcode build's instruction-trace callbacks differ from the ones this reader knows.");
+        raw.directory = @(argv[1]);
+        if (!raw.wanted) raw.problem = @"the replay's GPU description or pulse period was not given";
+        BOOL useEvents = raw.wanted && rawSymbols(profiler);
+        sites = [NSMutableDictionary dictionary];
 
         id stream = [streamClass dataFromArchivedDataURL:[NSURL fileURLWithPath:@(argv[1]) isDirectory:YES]];
         if (!stream) return fail(@"Xcode could not open the shader profile archive.");
@@ -779,10 +1050,12 @@ int main(int argc, const char *argv[]) {
         NSMutableArray *coreFacts = [NSMutableArray array];
         NSMutableArray<NSNumber *> *selected = [NSMutableArray array];  // indices into `all`
         NSMutableArray<NSDictionary<NSNumber *, NSMutableArray<NSNumber *> *> *> *candidates = [NSMutableArray array];
+        size_t *coreFirst = calloc(cores.count + 1, sizeof(size_t));  // a core's groups in `all`
         for (uint32_t coreIndex = 0; coreIndex < cores.count; coreIndex++) {
             id core = cores[coreIndex];
             uint64_t count = [core cliquesCount];
             if (count > UINT32_MAX) return fail(@"The archive has an invalid number of SIMD groups.");
+            coreFirst[coreIndex] = allCount; coreFirst[coreIndex + 1] = allCount + count;
             NSMutableDictionary<NSNumber *, NSMutableArray<NSNumber *> *> *byShader = [NSMutableDictionary dictionary];
             for (uint32_t index = 0; index < count; index++) {
                 GroupFacts facts = haveFacts ? groupFacts(trace, cores, coreIndex, index)
@@ -877,6 +1150,8 @@ int main(int argc, const char *argv[]) {
         FILE *windows = writeWindows ? fopen([directory stringByAppendingPathComponent:@"windows.bin"].fileSystemRepresentation, "wb") : NULL;
         if (!groups || (writeWindows && !windows)) return fail(@"Cannot write the decoded groups.");
         NSUInteger exported = 0, failed = 0, timesChecked = 0, timesAgreed = 0, coarsened = 0, prunedGroups = 0, wrongBinary = 0;
+        NSUInteger fromEvents = 0;
+        NSMutableSet<NSNumber *> *coresWithoutEvents = [NSMutableSet set];
         NSMutableDictionary<NSNumber *, NSMutableArray<NSNumber *> *> *coreCounts = [NSMutableDictionary dictionary];  // core -> [selected, decoded]
         uint64_t windowsWritten = 0;
         const uint32_t timedStyle = 1;
@@ -908,13 +1183,21 @@ int main(int argc, const char *argv[]) {
                     @catch (NSException *exception) { entryMatches = NO; }
                 }
                 wrongBinary += !entryMatches;
+                BOOL timed = NO;
+                if (useEvents && haveFacts) {
+                    size_t first = coreFirst[facts.core];
+                    if (loadCore(facts.core, all + first, (uint32_t)(coreFirst[facts.core + 1] - first))) timed = retime(&facts, &end);
+                    else [coresWithoutEvents addObject:coreKey];
+                }
+                fromEvents += timed;
                 double retire = 0, tail = 0;
-                aggregate(begin, end, &retire, &tail);
+                aggregate(begin, end, timed ? leadReason : NULL, &retire, &tail);
                 size_t exactSegments = segmentCount;
                 BOOL coarse = coarsen(begin, end, (size_t)laneSegments);
                 coarsened += coarse;
 
                 collectSpans(root, 0);
+                if (timed) moveSpans(begin, end);
                 size_t spansTotal = pruneSpans((size_t)maxSpans);
                 prunedGroups += spansTotal > spanCount;
 
@@ -924,7 +1207,8 @@ int main(int argc, const char *argv[]) {
                     if (s->end <= s->start) continue;
                     [lane addObject:@[ @(s->start), @(s->end), @((uint64_t)(s->retire + 0.5)), @(s->instructions), @(s->windows),
                                        optional(s->topBinary), optional(s->topInstruction),
-                                       optional(s->nextBinary), optional(s->nextInstruction) ]];
+                                       optional(s->nextBinary), optional(s->nextInstruction),
+                                       s->cause == NO_REASON ? (id)NSNull.null : @(s->cause) ]];
                 }
                 NSMutableArray *spanRows = [NSMutableArray arrayWithCapacity:spanCount];
                 for (size_t i = 0; i < spanCount; i++) {
@@ -952,8 +1236,22 @@ int main(int argc, const char *argv[]) {
                     @"instructions_retired": @(retired), @"windows": @(packetCount), @"retire_ns": @(retire),
                     @"blocked_after_last_ns": @(tail), @"lane": lane, @"lane_exact": @(!coarse), @"lane_segments_exact": @(exactSegments),
                     @"spans": spanRows, @"spans_total": @(spansTotal), @"instructions": instructions,
-                    @"entry_matches_binary": @(entryMatches),
+                    @"entry_matches_binary": @(entryMatches), @"times_from_raw_events": @(timed),
                 } mutableCopy];
+                if (timed) {  // reason, last instruction before (binary, index), first after (binary, index), count, ns
+                    NSMutableArray *stalls = [NSMutableArray arrayWithCapacity:sites.count];
+                    for (NSString *key in sites) {
+                        NSArray<NSString *> *parts = [key componentsSeparatedByString:@" "];
+                        BOOL known = parts[1].intValue >= 0;
+                        [stalls addObject:@[ @(parts[0].intValue), known ? @(parts[1].intValue) : (id)NSNull.null,
+                                             known ? @(parts[2].intValue) : (id)NSNull.null, @(parts[3].longLongValue),
+                                             @(parts[4].longLongValue), sites[key][0], sites[key][1] ]];
+                    }
+                    NSMutableArray *advances = [NSMutableArray arrayWithCapacity:REASONS];
+                    for (int k = 0; k < REASONS; k++) [advances addObject:@(reasonCounts[k])];
+                    line[@"stalls"] = stalls;
+                    line[@"advances_by_reason"] = advances;
+                }
                 Position p;
                 if (positionsValid && facts.position != NONE && positionAt(facts.position, &p)) {
                     line[@"threadgroup"] = @[ @(p.x), @(p.y), @(p.z) ];
@@ -992,6 +1290,14 @@ int main(int argc, const char *argv[]) {
         }
         fclose(groups);
         if (windows) fclose(windows);
+        NSMutableArray<NSString *> *reasonNames = [NSMutableArray array];
+        if (useEvents) {
+            for (uint32_t k = 0; k < REASONS; k++) {
+                const char *name = raw.reasonName(k);
+                [reasonNames addObject:name && *name ? @(name) : [NSString stringWithFormat:@"reason %u", k]];
+            }
+            unloadCore();
+        }
         if (!exported) return fail(@"Xcode decoded no SIMD-group histories for the selection.");
         // keep the table only if its times bracket every decoded group's trace
         BOOL tableTrusted = haveFacts && timesChecked && timesAgreed == timesChecked;
@@ -1031,6 +1337,10 @@ int main(int argc, const char *argv[]) {
             @"lane_segments": @(laneSegments), @"groups_with_coarsened_lane": @(coarsened),
             @"max_spans": @(maxSpans), @"groups_with_pruned_spans": @(prunedGroups), @"markers": markerText ?: @"",
             @"raw_windows": @(writeWindows), @"raw_windows_record": @"<QIII: timestamp, window length, instructions, pattern",
+            @"events": @{ @"groups_timed_from_raw_events": @(fromEvents), @"groups_timed_by_xcode": @(exported - fromEvents),
+                          @"problem": raw.problem ?: @"", @"pulse_cycles": @(raw.pulse),
+                          @"cores_without_raw_events": [coresWithoutEvents.allObjects sortedArrayUsingSelector:@selector(compare:)],
+                          @"reasons": reasonNames, @"deactivating_reasons": @[ @2, @3, @4, @5, @6, @7, @8, @9 ] },
         };
         if (!writeJSON(summary, [directory stringByAppendingPathComponent:@"trace.json"]) ||
             !writeJSON(binaryOut, [directory stringByAppendingPathComponent:@"binaries.json"]) ||
@@ -1039,9 +1349,9 @@ int main(int argc, const char *argv[]) {
             (writeWindows && !writeJSON(patterns, [directory stringByAppendingPathComponent:@"patterns.json"]))) {
             return fail(@"Cannot write the decoded summary.");
         }
-        fprintf(stderr, "Decoded %lu of %lu sampled SIMD groups (%zu traced on %lu cores; threadgroups %s).\n",
+        fprintf(stderr, "Decoded %lu of %lu sampled SIMD groups (%zu traced on %lu cores; threadgroups %s; %lu timed from raw events).\n",
                 (unsigned long)exported, (unsigned long)selected.count, allCount, (unsigned long)cores.count,
-                positionsValid ? "from Xcode" : "unavailable");
+                positionsValid ? "from Xcode" : "unavailable", (unsigned long)fromEvents);
         return 0;
     }
 }

@@ -19,6 +19,14 @@ CLOCK_NOTE = (
     "A window that retired instructions counts as retiring for its whole length; the rest of a group's lifetime is "
     "'nothing retired', charged to the instruction that retired next."
 )
+EVENTS_NOTE = (
+    "Groups are timed from the raw trace's events: each advance of a group's program counter sits in the window it "
+    "was reported in, and a stretch with nothing retired carries the reason of the event before it."
+)
+XCODE_TIMES_NOTE = (
+    "{count} of {total} sampled groups are timed by Xcode's history ({why}). It draws the instructions that follow a "
+    "stall at the start of the stall, so for these groups a stall is charged a few instructions late and has no reason."
+)
 TABLE = [("core", "<u4"), ("group", "<u4"), ("begin", "<u8"), ("end", "<u8"), ("pc", "<u8"), ("instructions", "<u4"),
          ("valid", "<u4"), ("tg_x", "<u4"), ("tg_y", "<u4"), ("tg_z", "<u4"), ("simdgroup", "<u4"), ("dispatch", "<u4")]
 
@@ -113,7 +121,18 @@ def span_label(facts):
     return short(facts.get("name"), 90), args
 
 
-def lane_spans(group, binaries, limit):
+def cause_text(cause, events):
+    """A blocked stretch's reason in words; None without raw events."""
+    if cause is None or not events.get("reasons"):
+        return None
+    if cause >= len(events["reasons"]):
+        return "before the first instruction"
+    if cause in events.get("deactivating_reasons", ()):
+        return f"descheduled: {events['reasons'][cause]}"
+    return "scheduled, retiring nothing"
+
+
+def lane_spans(group, binaries, limit, events):
     """Retirement-lane spans (start, end, kind, label, args), merged to at most `limit`."""
     out = []
 
@@ -127,7 +146,7 @@ def lane_spans(group, binaries, limit):
         else:
             out.append([start, end, kind, label, dict(args)])
 
-    for start, end, retire, instructions, windows, top_binary, top_instruction, next_binary, next_instruction in group["lane"]:
+    for start, end, retire, instructions, windows, top_binary, top_instruction, next_binary, next_instruction, *rest in group["lane"]:
         retire = min(retire, end - start)
         if retire > 0:
             add(start, start + retire, "retire", binaries.label(top_binary, top_instruction),
@@ -135,7 +154,8 @@ def lane_spans(group, binaries, limit):
         if end - start - retire > 0:
             label = binaries.label(next_binary, next_instruction) if next_instruction is not None else "group ending"
             matrix = next_instruction is not None and binaries.where(next_binary, next_instruction)["matrix"]
-            add(start + retire, end, "blocked", f"nothing retired; next: {label}", {"next_is_matrix_unit": matrix})
+            cause = cause_text(rest[0] if rest else None, events)
+            add(start + retire, end, "blocked", f"{cause or 'nothing retired'}; next: {label}", {"next_is_matrix_unit": matrix})
     if len(out) > limit:  # over the limit: equal time buckets
         begin, end = out[0][0], out[-1][1]
         buckets = max(limit // 2, 1)
@@ -354,7 +374,9 @@ def export(directory, output, *, replay=None, max_spans=400):
         "groups": 0, "lifetime": [], "retire": 0.0, "blocked": 0.0, "instructions": 0, "matrix_instructions": 0,
         "blocked_matrix": 0.0, "windows": 0, "by_line": defaultdict(float), "by_function": defaultdict(float),
         "by_kernel_line": defaultdict(float), "blocked_by_line": defaultdict(float), "blocked_by_function": defaultdict(float),
-        "threadgroups": set(), "coarse": 0, "wrong_binary": 0, "markers": defaultdict(list)})
+        "threadgroups": set(), "coarse": 0, "wrong_binary": 0, "markers": defaultdict(list),
+        "by_cause": defaultdict(lambda: [0, 0.0]), "sites": defaultdict(lambda: [0, 0.0]), "advances": Counter(), "timed": 0})
+    trace_events = trace_facts.get("events") or {}
     seen_cores = set()
     groups = sorted(read_groups(directory), key=lambda g: (g["core"], g.get("dispatch", UNKNOWN),
                                                            g.get("threadgroup") or [UNKNOWN] * 3,
@@ -373,6 +395,14 @@ def export(directory, output, *, replay=None, max_spans=400):
         s["coarse"] += not group["lane_exact"]
         s["wrong_binary"] += not group.get("entry_matches_binary", True)
         s["blocked_by_line"][(None, "(after the last instruction)", None)] += group["blocked_after_last_ns"]
+        s["timed"] += bool(group.get("times_from_raw_events"))
+        for cause, last_binary, last_instruction, next_binary, next_instruction, count, ns in group.get("stalls", ()):
+            text = cause_text(cause, trace_events)
+            before = binaries.label(last_binary, last_instruction) if last_instruction is not None else "(group start)"
+            for table, key in ((s["by_cause"], text), (s["sites"], (text, before, binaries.label(next_binary, next_instruction)))):
+                table[key][0] += count
+                table[key][1] += ns
+        s["advances"].update(dict(zip(trace_events.get("reasons", ()), group.get("advances_by_reason", ()))))
         for binary, rows in group["instructions"].items():
             for instruction, hits, retire, blocked in rows:
                 where = binaries.where(int(binary), instruction)
@@ -435,7 +465,7 @@ def export(directory, output, *, replay=None, max_spans=400):
             text, args = span_label(labels[label])
             events.append({"ph": "X", "pid": pid, "tid": base + 2, "cat": "Marker", "name": text, "ts": start / 1000,
                            "dur": max(end - start, 1) / 1000, "args": args})
-        for start, end, kind, label, args in lane_spans(group, binaries, max_spans):
+        for start, end, kind, label, args in lane_spans(group, binaries, max_spans, trace_events):
             events.append({"ph": "X", "pid": pid, "tid": base + 1,
                            "cat": "Nothing retired" if kind == "blocked" else "Retiring", "name": label,
                            "ts": start / 1000, "dur": max(end - start, 1) / 1000, "args": args})
@@ -447,7 +477,7 @@ def export(directory, output, *, replay=None, max_spans=400):
                                         "consistent_state_achieved", "groups_total", "groups_exported", "groups_failed",
                                         "cores_with_groups", "cores_with_decoded_groups", "groups_decoded_against_another_binary",
                                         "threadgroups", "lane_segments", "groups_with_coarsened_lane", "max_spans",
-                                        "groups_with_pruned_spans")}}
+                                        "groups_with_pruned_spans", "events")}}
     for core in range(len(trace_facts.get("cores", []))):
         if core not in seen_cores:
             events.append({"ph": "M", "pid": core + 1, "tid": 0, "name": "process_name", "args": {"name": f"GPU core {core}"}})
@@ -460,7 +490,15 @@ def export(directory, output, *, replay=None, max_spans=400):
     counter_tracks(directory, events, report)
 
     report["shaders"] = {}
-    lines = [CLOCK_NOTE, ""]
+    lines = [CLOCK_NOTE]
+    timed, untimed = trace_events.get("groups_timed_from_raw_events", 0), trace_events.get("groups_timed_by_xcode", len(groups))
+    if timed:
+        lines.append(EVENTS_NOTE)
+    if untimed:
+        why = trace_events.get("problem") or "their raw events did not line up with Xcode's instruction trace"
+        lines.append(XCODE_TIMES_NOTE.format(count=untimed, total=timed + untimed, why=why))
+    report["event_times"] = lines[1:]
+    lines.append("")
     if replay and replay.get("execution"):
         lines += [f"Replay: {replay['execution']} execution, GPU state {replay.get('gpu_state', '?')}", ""]
     threadgroup_facts = trace_facts.get("threadgroups") or {}
@@ -540,6 +578,15 @@ def export(directory, output, *, replay=None, max_spans=400):
             "retirement_time_by_kernel_line": rows(s["by_kernel_line"], lifetime, "kernel_line"),
             "nothing_retired_before_function": rows(s["blocked_by_function"], lifetime, "function"),
             "nothing_retired_before_line": rows(s["blocked_by_line"], lifetime, "line"),
+            "groups_timed_from_raw_events": s["timed"],
+            "advances_by_reason": {reason: count for reason, count in s["advances"].items() if count},
+            "nothing_retired_by_reason": [
+                {"reason": reason, "stretches": count, "ns": round(ns, 1), "share_of_lifetime": round(ns / lifetime, 4)}
+                for reason, (count, ns) in sorted(s["by_cause"].items(), key=lambda item: -item[1][1])],
+            "nothing_retired_sites": [
+                {"reason": reason, "after": before, "before": after, "stretches": count, "ns": round(ns, 1),
+                 "share_of_lifetime": round(ns / lifetime, 4)}
+                for (reason, before, after), (count, ns) in sorted(s["sites"].items(), key=lambda item: -item[1][1])[:25]],
         }
         report["shaders"][name] = entry
         lines += [f"== {name}",
@@ -572,11 +619,19 @@ def export(directory, output, *, replay=None, max_spans=400):
         lines += [f"     {row['share_of_lifetime']:6.1%}  {short(row['function'], 90)}" for row in entry["nothing_retired_before_function"][:10]]
         lines += ["   nothing retired, by the line of the instruction that retired next:"]
         lines += [f"     {row['share_of_lifetime']:6.1%}  {line_text(row)}" for row in entry["nothing_retired_before_line"][:12]]
+        if entry["nothing_retired_by_reason"]:
+            lines += [f"   nothing retired, by the reason of the event before ({s['timed']} of {s['groups']} groups timed from raw events):"]
+            lines += [f"     {row['share_of_lifetime']:6.1%}  {row['reason']}  ({row['stretches']:,} stretches)"
+                      for row in entry["nothing_retired_by_reason"]]
+            lines += ["   nothing retired, by site (reason: last instruction retired → first retired after):"]
+            lines += [f"     {row['share_of_lifetime']:6.1%}  {row['reason']}: {short(row['after'], 60)} → {short(row['before'], 60)}  "
+                      f"({row['stretches']:,})" for row in entry["nothing_retired_sites"][:12]]
         lines.append("")
     report["groups_exported"] = len(groups)
     report["cores_with_sampled_groups"] = sorted(seen_cores)
 
-    trace = {"traceEvents": events, "displayTimeUnit": "ns", "otherData": {"iket": {k: report[k] for k in ("clock", "replay", "decoded")}}}
+    trace = {"traceEvents": events, "displayTimeUnit": "ns",
+             "otherData": {"iket": {k: report[k] for k in ("clock", "event_times", "replay", "decoded")}}}
     with (output / "iket-perfetto.json").open("w") as stream:
         json.dump(trace, stream, separators=(",", ":"))
         stream.write("\n")
