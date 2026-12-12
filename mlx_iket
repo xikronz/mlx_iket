@@ -11,6 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+PROG, VERSION = "mlx_iket", "0.1.0"
 WORKLOAD_SCRIPT = Path(__file__).resolve().with_name("iket_capture.py")
 
 
@@ -242,59 +243,95 @@ def at_least(minimum):
     return parse
 
 
+class Help(argparse.HelpFormatter):
+    """Help in the usual command-line shape: Usage, Arguments, Commands, Options, each flag written once with its
+    value in angle brackets."""
+
+    def __init__(self, prog):
+        super().__init__(prog, max_help_position=34, width=100)
+
+    def add_usage(self, usage, actions, groups, prefix="Usage: "):
+        super().add_usage(usage, actions, groups, prefix)
+
+    def _format_action_invocation(self, action):
+        if not action.option_strings:
+            return self._metavar_formatter(action, action.dest)(1)[0]
+        flags = ", ".join(action.option_strings)
+        return flags if action.nargs == 0 else f"{flags} {self._format_args(action, action.dest)}"
+
+    def _format_action(self, action):
+        if isinstance(action, argparse._SubParsersAction):  # the commands themselves, without a heading of their own
+            return "".join(self._format_action(choice) for choice in action._get_subactions())
+        return super()._format_action(action)
+
+
+def command(commands, name, usage, about, run):
+    parser = commands.add_parser(name, help=about, description=about, usage=f"{PROG} {name} {usage}",
+                                 formatter_class=Help, add_help=False)
+    parser._positionals.title, parser._optionals.title = "Arguments", "Options"
+    parser.set_defaults(run=run)
+    return parser
+
+
 def add_output(parser):
-    parser.add_argument("-o", "--output", required=True, type=Path, help="New output directory")
+    parser.add_argument("-o", "--output", required=True, type=Path, metavar="<DIR>", help="New output directory")
 
 
 def add_xcode(parser):
-    parser.add_argument("--xcode", type=Path, metavar="XCODE.APP", help="Override the selected Xcode installation")
+    parser.add_argument("--xcode", type=Path, metavar="<XCODE.APP>", help="Override the selected Xcode installation")
 
 
 def add_recording_limit(parser):
-    parser.add_argument("--time-limit", help="Instruments recording limit, for example 2m")
+    parser.add_argument("--time-limit", metavar="<SPEC>", help="Instruments recording limit, for example 2m")
 
 
 def add_replay_mode(parser, *, state, execution):
-    parser.add_argument("--gpu-state", choices=("default", "low", "medium", "high"), default=state,
-                        help=f"GPU performance state during the replay (default: {state})")
-    parser.add_argument("--exec", dest="execution", choices=("overlapping", "serial"), default=execution,
-                        help=f"Let the GPU overlap work as in a live run, or run it serially (default: {execution})")
-    parser.add_argument("--desktop-user", metavar="NAME",
-                        help="Run gpudebug inside this logged-in user's desktop session when this session cannot reach "
-                             "the GPU tools service (needs passwordless sudo)")
+    parser.add_argument("--gpu-state", choices=("default", "low", "medium", "high"), default=state, metavar="<STATE>",
+                        help=f"Replay performance state: default, low, medium, high [default: {state}]")
+    parser.add_argument("--exec", dest="execution", choices=("overlapping", "serial"), default=execution, metavar="<MODE>",
+                        help=f"overlapping, as in a live run, or serial [default: {execution}]")
+    parser.add_argument("--desktop-user", metavar="<NAME>",
+                        help="Run gpudebug in this logged-in user's desktop session (needs sudo)")
 
 
 def add_gpu_stage(parser):
-    parser.add_argument("--gpu-lock", type=Path, metavar="FILE",
-                        help="Hold an exclusive lock on FILE (as lockf(1) does) only while the GPU is used")
+    parser.add_argument("--gpu-lock", type=Path, metavar="<FILE>",
+                        help="Hold an exclusive lock on FILE while the GPU is used")
     parser.add_argument("--gpu-only", action="store_true",
-                        help="Stop after the GPU work (capture, replay, live recording); finish later with `analyze`")
+                        help="Stop after the GPU work; finish later with `analyze`")
 
 
 def add_sampling(parser):
-    parser.add_argument("--groups-per-core", type=at_least(1), default=4,
-                        help="SIMD groups decoded in detail per GPU core and shader: whole threadgroups, evenly spaced "
-                             "(default: 4)")
-    parser.add_argument("--max-groups", type=at_least(2), default=4000, help="Upper bound on groups decoded in detail (default: 4000)")
-    parser.add_argument("--cores", metavar="A,B,...", help="Decode groups in detail only on these GPU cores")
-    parser.add_argument("--lane-segments", type=at_least(16), default=2000,
-                        help="Resolution kept for a sampled group's retirement lane; a longer trace is averaged into "
-                             "this many equal stretches (default: 2000). The summary always uses the full trace")
-    parser.add_argument("--markers", metavar="TEXT",
-                        help="Treat shader functions whose name contains TEXT as markers: their own track per sampled "
-                             "group, a timing table in the summary, and never thinned")
+    parser.add_argument("--groups-per-core", type=at_least(1), default=4, metavar="<N>",
+                        help="SIMD groups decoded in detail per core and shader [default: 4]")
+    parser.add_argument("--max-groups", type=at_least(2), default=4000, metavar="<N>",
+                        help="Upper bound on groups decoded in detail [default: 4000]")
+    parser.add_argument("--cores", metavar="<A,B,...>", help="Decode in detail only on these GPU cores")
+    parser.add_argument("--lane-segments", type=at_least(16), default=2000, metavar="<N>",
+                        help="Stretches a group's retirement lane is averaged into [default: 2000]")
+    parser.add_argument("--markers", metavar="<TEXT>",
+                        help="Shader functions whose name contains TEXT get their own track")
     parser.add_argument("--raw-windows", action="store_true",
-                        help="Also keep the sampled groups' instruction trace itself (decoded/windows.bin; 20 bytes per window)")
-    parser.add_argument("--max-spans", type=at_least(50), default=400,
-                        help="Spans kept per track of a sampled group; longer tracks are coarsened (default: 400)")
+                        help="Also keep the instruction trace itself (decoded/windows.bin)")
+    parser.add_argument("--max-spans", type=at_least(50), default=400, metavar="<N>",
+                        help="Spans kept per track of a sampled group [default: 400]")
+
+
+def add_help_flag(parser):
+    parser.add_argument("-h", "--help", action="help", help="Print help")
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="action", required=True)
-    trace = commands.add_parser("trace", help="Capture a workload file, replay it, and write every GPU core's timeline")
-    trace.add_argument("workload", type=Path, help="Python file defining iket_workload(**arguments) (see iket_capture.py)")
-    trace.add_argument("arguments", nargs="*", metavar="KEY=VALUE", help="Arguments for the workload")
+    parser = argparse.ArgumentParser(prog=PROG, description=__doc__.split("\n")[0],
+                                     usage=f"{PROG} <COMMAND> [OPTIONS]", formatter_class=Help, add_help=False)
+    parser._optionals.title = "Options"
+    commands = parser.add_subparsers(dest="action", required=True, title="Commands", metavar="<COMMAND>", prog=PROG)
+
+    trace = command(commands, "trace", "[OPTIONS] -o <DIR> <WORKLOAD> [KEY=VALUE]...",
+                    "Capture a workload file, replay it, and write every GPU core's timeline", run_trace)
+    trace.add_argument("workload", type=Path, metavar="<WORKLOAD>",
+                       help="Python file defining iket_workload(**arguments)")
+    trace.add_argument("arguments", nargs="*", metavar="[KEY=VALUE]...", help="Arguments for the workload")
     add_output(trace)
     add_xcode(trace)
     add_replay_mode(trace, state="high", execution="overlapping")
@@ -302,35 +339,44 @@ def main(argv=None):
     add_recording_limit(trace)
     add_gpu_stage(trace)
     trace.add_argument("--live", action="store_true",
-                       help="Also record the workload live in Instruments (hardware counters, Shader Timeline) and compare "
-                            "each kernel's live interval with the replay's")
-    trace.add_argument("--live-iterations", type=at_least(1), default=32, help="Workload iterations in the live recording (default: 32)")
-    trace.set_defaults(run=run_trace)
+                       help="Also record the workload live in Instruments and compare")
+    trace.add_argument("--live-iterations", type=at_least(1), default=32, metavar="<N>",
+                       help="Workload iterations in the live recording [default: 32]")
+    add_help_flag(trace)
 
-    timeline = commands.add_parser("timeline", help="Write every GPU core's timeline for an existing .gputrace or replay stream")
-    timeline.add_argument("source", type=Path, help="A .gputrace (replayed first unless it embeds a replay) or a .gpuprofiler_raw directory")
+    timeline = command(commands, "timeline", "[OPTIONS] -o <DIR> <SOURCE>",
+                       "Write every GPU core's timeline for an existing capture or replay", run_timeline)
+    timeline.add_argument("source", type=Path, metavar="<SOURCE>",
+                          help="A .gputrace or a .gpuprofiler_raw directory")
     add_output(timeline)
     add_xcode(timeline)
     add_replay_mode(timeline, state="high", execution="overlapping")
     add_sampling(timeline)
     add_gpu_stage(timeline)
-    timeline.set_defaults(run=run_timeline)
+    add_help_flag(timeline)
 
-    analyze = commands.add_parser("analyze", help="Finish a trace or timeline that ran with --gpu-only (uses no GPU)")
-    analyze.add_argument("directory", type=Path, help="Output directory of the --gpu-only run")
+    analyze = command(commands, "analyze", "[OPTIONS] <DIRECTORY>",
+                      "Finish a trace or timeline that ran with --gpu-only (uses no GPU)", run_analyze)
+    analyze.add_argument("directory", type=Path, metavar="<DIRECTORY>", help="Output directory of the --gpu-only run")
     add_xcode(analyze)
     add_sampling(analyze)
-    analyze.set_defaults(run=run_analyze)
+    add_help_flag(analyze)
 
-    record = commands.add_parser("record", help="Record Metal System Trace for a command")
+    record = command(commands, "record", "[OPTIONS] -o <DIR> -- <COMMAND>...",
+                     "Record Metal System Trace for a command", run_record)
     add_output(record)
     add_xcode(record)
     add_recording_limit(record)
     record.add_argument("--counters", action="store_true",
-                        help="Record the GPU hardware counters and the Shader Timeline (a patched copy of Xcode's template), "
-                             "and write the live kernel intervals as Perfetto tracks")
-    record.add_argument("command", nargs=argparse.REMAINDER, help="Command and its arguments, preceded by --")
-    record.set_defaults(run=run_record)
+                        help="Record the GPU hardware counters and the Shader Timeline")
+    record.add_argument("command", nargs=argparse.REMAINDER, metavar="<COMMAND>...",
+                        help="Command and its arguments, preceded by --")
+    add_help_flag(record)
+
+    add_help_flag(parser)
+    parser.add_argument("-V", "--version", action="version", version=f"{PROG} {VERSION}", help="Print version")
+    groups = parser._action_groups  # list the commands above the options
+    groups[1], groups[2] = groups[2], groups[1]
 
     args = parser.parse_args(argv)
     try:
