@@ -1,0 +1,4 @@
+# Python 3.11 or later. Tested with Python 3.12, mlx 0.32.4 and numpy 2.5.5.
+mlx
+# numpy is optional: it enables the tracks and counters that cover every SIMD group.
+numpy
