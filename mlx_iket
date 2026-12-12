@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""IKET-style GPU timelines on Apple silicon: what every GPU core and SIMD group did, from Xcode's Metal tools.
+
+trace captures and replays a workload file; timeline reads an existing Metal capture or replay; analyze finishes a
+run whose GPU work is done; record makes a live Instruments recording."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+WORKLOAD_SCRIPT = Path(__file__).resolve().with_name("iket_capture.py")
+
+
+def new_directory(path):
+    path = path.expanduser().absolute()
+    path.mkdir(parents=True)
+    return path
+
+
+def existing_path(path):
+    return path.expanduser().resolve(strict=True)
+
+
+def record_instruments(command, trace, args):
+    from instruments import export_trace_toc, record_metal_system_trace
+
+    print("Recording Metal activity in Instruments.", flush=True)
+    record_metal_system_trace(command, trace, time_limit=args.time_limit, xcode=args.xcode)
+    print(f"Instruments recording: {trace}", flush=True)
+    export_trace_toc(trace, trace.with_suffix(".toc.xml"), xcode=args.xcode)
+
+
+def replay_options(args):
+    return {"gpu_state": args.gpu_state, "execution": args.execution, "desktop_user": args.desktop_user}
+
+
+def generic_timeline(profile, output, args, replay=None):
+    """Decode any replay stream and write the per-core timeline and summary."""
+    from iket_export import export
+    from metal_replay import decode_generic
+
+    print("Reading every GPU core's SIMD groups from the replay.", flush=True)
+    decoded, facts = decode_generic(profile, output / "decoded", xcode=args.xcode, groups_per_core=args.groups_per_core,
+                                    max_groups=args.max_groups, cores=args.cores, lane_segments=args.lane_segments,
+                                    raw_windows=args.raw_windows, markers=args.markers)
+    replay = {**(replay or {}), "xcode_archive": facts}
+    trace, report = export(decoded, output, replay=replay, max_spans=args.max_spans)
+    print(f"Perfetto trace: {trace}", flush=True)
+    print(f"Summary: {output / 'summary.txt'}", flush=True)
+    occupancy = report.get("occupancy")
+    if isinstance(occupancy, dict):
+        print(f"{occupancy['groups']:,} SIMD groups on {occupancy['cores']} GPU cores; "
+              f"{report['groups_exported']} sampled in detail.", flush=True)
+    return report
+
+
+def run_workload(workload, arguments, extra, environment=None):
+    command = [sys.executable, str(WORKLOAD_SCRIPT), str(workload), *arguments, *extra]
+    subprocess.run(command, env=environment, check=True)
+    return command
+
+
+STATE = "iket-run.json"
+
+
+class gpu_stage:
+    """The GPU part of a command. With --gpu-lock FILE, holds an exclusive lockf(1)-style lock on FILE for that
+    part only."""
+
+    def __init__(self, args):
+        self.path, self.stream = getattr(args, "gpu_lock", None), None
+
+    def __enter__(self):
+        if self.path is not None:
+            import fcntl
+
+            self.stream = open(self.path.expanduser(), "a")
+            print(f"Waiting for the GPU lock {self.path}.", flush=True)
+            fcntl.flock(self.stream, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        if self.stream is not None:
+            self.stream.close()
+            print("GPU work finished; the GPU lock is released.", flush=True)
+        return False
+
+
+def live_record(workload, arguments, output, args):
+    """Record the workload in Instruments with hardware counters and the Shader Timeline. A short recording goes
+    first: the first of a series can come back without counter rows."""
+    from instruments import counter_template, record_metal_system_trace
+
+    live = output / "live"
+    live.mkdir()
+    template = counter_template(live / "metal-system-counters.tracetemplate", xcode=args.xcode)
+    command = [sys.executable, str(WORKLOAD_SCRIPT), str(workload), *arguments,
+               "--iterations", str(args.live_iterations), "--metadata", str(live / "run.json")]
+    print("Recording the live run in Instruments (a short throwaway recording first).", flush=True)
+    record_metal_system_trace(["/bin/sleep", "2"], live / "throwaway.trace", time_limit="3s", xcode=args.xcode, template=template)
+    trace = live / "metal-system.trace"
+    record_metal_system_trace(command, trace, time_limit=args.time_limit, xcode=args.xcode, template=template)
+    if not (live / "run.json").is_file():
+        raise RuntimeError(f"The workload did not finish under Instruments. See {trace}.")
+
+
+def live_analyse(output, args, report):
+    """No GPU: the workload's Shader Timeline, and each live iteration against the replay."""
+    from instruments import export_trace_toc, kernel_intervals
+    from iket_production import calibrate, live_report
+
+    live = output / "live"
+    trace = live / "metal-system.trace"
+    export_trace_toc(trace, live / "metal-system.toc.xml", xcode=args.xcode)
+    run = json.loads((live / "run.json").read_text())
+    intervals = kernel_intervals(trace, live, xcode=args.xcode, pid=run.get("pid"))
+    stats = live_report(intervals, output)
+    comparison = calibrate(stats, report.get("shader_activity", {}))
+    # The workload's own clock per iteration is the firm live figure (it includes submit and wait); the
+    # Shader Timeline is sampled.
+    walls = sorted(mark["t1"] - mark["t0"] for mark in run.get("marks", []))
+    occupancy = report.get("occupancy") if isinstance(report.get("occupancy"), dict) else {}
+    iteration = {"iterations": len(walls), "live_wall_ns_median": round(walls[len(walls) // 2] * 1e9) if walls else None,
+                 "live_wall_ns_min": round(walls[0] * 1e9) if walls else None,
+                 "replay_gpu_span_ns": occupancy.get("span_ns")}
+    if walls and occupancy.get("span_ns"):
+        iteration["replay_over_live"] = round(occupancy["span_ns"] / (walls[len(walls) // 2] * 1e9), 3)
+    (output / "live.json").write_text(json.dumps({"iteration": iteration, "kernels": stats,
+                                                  "replay_against_live_kernel_intervals": comparison}, indent=1) + "\n")
+    print(f"Live run: {trace} ({len(intervals)} kernel intervals of the workload's process). "
+          f"Tracks: {output / 'live-perfetto.json'}", flush=True)
+    if not intervals:
+        print("  Instruments reported no kernel intervals for the workload in this recording (its Shader Timeline is "
+              "sampled and sometimes empty); the iteration comparison below does not depend on it.", flush=True)
+    if iteration.get("replay_over_live"):
+        print(f"  One iteration: replay GPU span {iteration['replay_gpu_span_ns'] / 1e6:.3f} ms; live wall clock median "
+              f"{iteration['live_wall_ns_median'] / 1e6:.3f} ms, including submit and wait (x{iteration['replay_over_live']}).", flush=True)
+    for name, row in comparison.items():
+        print(f"  {name[:70]}: replay {row['replay_active_ns'] / 1e6:.3f} ms active; live Shader Timeline median "
+              f"{row['live_median_ns'] / 1e6:.3f} ms over {row['live_intervals']} sampled intervals", flush=True)
+
+
+def analyse(output, args):
+    """Everything after the GPU work, from the state file in the output directory."""
+    state = json.loads((output / STATE).read_text())
+    if (output / "summary.json").exists():
+        raise FileExistsError(f"{output} is analysed already.")
+    report = generic_timeline(Path(state["profile"]), output, args, state.get("replay"))
+    if state.get("live"):
+        live_analyse(output, args, report)
+
+
+def finish(output, args, state):
+    (output / STATE).write_text(json.dumps(state, indent=1) + "\n")
+    if args.gpu_only:
+        print(f"GPU work is done. Finish without the GPU: {Path(sys.argv[0]).name} analyze {output}", flush=True)
+    else:
+        analyse(output, args)
+
+
+def run_trace(args):
+    workload = existing_path(args.workload)
+    output = new_directory(args.output)
+    trace, metadata = output / "workload.gputrace", output / "capture.json"
+    from metal_replay import replay_trace
+
+    with gpu_stage(args):  # capture, replay, live recording
+        print("Capturing one iteration of the workload.", flush=True)
+        run_workload(workload, args.arguments, ["--trace", str(trace), "--metadata", str(metadata)],
+                     dict(os.environ, MTL_CAPTURE_ENABLED="1"))
+        if not trace.is_dir():
+            raise RuntimeError(f"The workload wrote no Metal capture. See {output}.")
+        print(f"Replaying it under Xcode's shader profiler ({args.execution} execution, GPU state {args.gpu_state}).", flush=True)
+        profile = replay_trace(trace, output / "replay", xcode=args.xcode, **replay_options(args))
+        if args.live:
+            live_record(workload, args.arguments, output, args)
+    finish(output, args, {"kind": "trace", "profile": str(profile), "live": bool(args.live),
+                          "replay": {"execution": args.execution, "gpu_state": args.gpu_state,
+                                     "capture": json.loads(metadata.read_text())}})
+
+
+def run_timeline(args):
+    source = existing_path(args.source)
+    output = new_directory(args.output)
+    replay = None
+    if source.suffix == ".gputrace" and not any(source.glob("*.gpuprofiler_raw/streamData")):
+        from metal_replay import replay_trace
+
+        with gpu_stage(args):
+            print(f"Replaying the capture under Xcode's shader profiler ({args.execution} execution, GPU state {args.gpu_state}).", flush=True)
+            source = replay_trace(source, output / "replay", xcode=args.xcode, **replay_options(args))
+        replay = {"execution": args.execution, "gpu_state": args.gpu_state}
+    elif source.suffix == ".gputrace":
+        streams = sorted(path.parent for path in source.glob("*.gpuprofiler_raw/streamData"))
+        if len(streams) != 1:
+            raise ValueError(f"Found {len(streams)} embedded replay streams in {source}. Pass one .gpuprofiler_raw directory.")
+        source = streams[0]
+    finish(output, args, {"kind": "timeline", "profile": str(source), "live": False, "replay": replay})
+
+
+def run_analyze(args):
+    output = existing_path(args.directory)
+    if not (output / STATE).is_file():
+        raise ValueError(f"{output} was not left by trace --gpu-only or timeline --gpu-only.")
+    analyse(output, args)
+
+
+def run_record(args):
+    command = args.command
+    if command and command[0] == "--":
+        command = command[1:]
+    if not command:
+        raise ValueError("Supply a command after --")
+    output = new_directory(args.output)
+    if not args.counters:
+        record_instruments(command, output / "metal-system.trace", args)
+        return
+    from instruments import counter_template, export_trace_toc, kernel_intervals, record_metal_system_trace
+    from iket_production import live_report
+
+    template = counter_template(output / "metal-system-counters.tracetemplate", xcode=args.xcode)
+    print("Recording with GPU hardware counters and the Shader Timeline (a short throwaway recording first).", flush=True)
+    record_metal_system_trace(["/bin/sleep", "2"], output / "throwaway.trace", time_limit="3s", xcode=args.xcode, template=template)
+    trace = output / "metal-system.trace"
+    record_metal_system_trace(command, trace, time_limit=args.time_limit, xcode=args.xcode, template=template)
+    export_trace_toc(trace, output / "metal-system.toc.xml", xcode=args.xcode)
+    intervals = kernel_intervals(trace, output, xcode=args.xcode)
+    stats = live_report(intervals, output)
+    (output / "live.json").write_text(json.dumps({"kernels": stats}, indent=1) + "\n")
+    print(f"Instruments recording: {trace} ({len(intervals)} kernel intervals; tracks in {output / 'live-perfetto.json'})", flush=True)
+
+
+def at_least(minimum):
+    def parse(value):
+        number = int(value, 0)
+        if number < minimum:
+            raise argparse.ArgumentTypeError(f"expected an integer of {minimum} or greater")
+        return number
+    return parse
+
+
+def add_output(parser):
+    parser.add_argument("-o", "--output", required=True, type=Path, help="New output directory")
+
+
+def add_xcode(parser):
+    parser.add_argument("--xcode", type=Path, metavar="XCODE.APP", help="Override the selected Xcode installation")
+
+
+def add_recording_limit(parser):
+    parser.add_argument("--time-limit", help="Instruments recording limit, for example 2m")
+
+
+def add_replay_mode(parser, *, state, execution):
+    parser.add_argument("--gpu-state", choices=("default", "low", "medium", "high"), default=state,
+                        help=f"GPU performance state during the replay (default: {state})")
+    parser.add_argument("--exec", dest="execution", choices=("overlapping", "serial"), default=execution,
+                        help=f"Let the GPU overlap work as in a live run, or run it serially (default: {execution})")
+    parser.add_argument("--desktop-user", metavar="NAME",
+                        help="Run gpudebug inside this logged-in user's desktop session when this session cannot reach "
+                             "the GPU tools service (needs passwordless sudo)")
+
+
+def add_gpu_stage(parser):
+    parser.add_argument("--gpu-lock", type=Path, metavar="FILE",
+                        help="Hold an exclusive lock on FILE (as lockf(1) does) only while the GPU is used")
+    parser.add_argument("--gpu-only", action="store_true",
+                        help="Stop after the GPU work (capture, replay, live recording); finish later with `analyze`")
+
+
+def add_sampling(parser):
+    parser.add_argument("--groups-per-core", type=at_least(1), default=4,
+                        help="SIMD groups decoded in detail per GPU core and shader: whole threadgroups, evenly spaced "
+                             "(default: 4)")
+    parser.add_argument("--max-groups", type=at_least(2), default=4000, help="Upper bound on groups decoded in detail (default: 4000)")
+    parser.add_argument("--cores", metavar="A,B,...", help="Decode groups in detail only on these GPU cores")
+    parser.add_argument("--lane-segments", type=at_least(16), default=2000,
+                        help="Resolution kept for a sampled group's retirement lane; a longer trace is averaged into "
+                             "this many equal stretches (default: 2000). The summary always uses the full trace")
+    parser.add_argument("--markers", metavar="TEXT",
+                        help="Treat shader functions whose name contains TEXT as markers: their own track per sampled "
+                             "group, a timing table in the summary, and never thinned")
+    parser.add_argument("--raw-windows", action="store_true",
+                        help="Also keep the sampled groups' instruction trace itself (decoded/windows.bin; 20 bytes per window)")
+    parser.add_argument("--max-spans", type=at_least(50), default=400,
+                        help="Spans kept per track of a sampled group; longer tracks are coarsened (default: 400)")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    trace = commands.add_parser("trace", help="Capture a workload file, replay it, and write every GPU core's timeline")
+    trace.add_argument("workload", type=Path, help="Python file defining iket_workload(**arguments) (see iket_capture.py)")
+    trace.add_argument("arguments", nargs="*", metavar="KEY=VALUE", help="Arguments for the workload")
+    add_output(trace)
+    add_xcode(trace)
+    add_replay_mode(trace, state="high", execution="overlapping")
+    add_sampling(trace)
+    add_recording_limit(trace)
+    add_gpu_stage(trace)
+    trace.add_argument("--live", action="store_true",
+                       help="Also record the workload live in Instruments (hardware counters, Shader Timeline) and compare "
+                            "each kernel's live interval with the replay's")
+    trace.add_argument("--live-iterations", type=at_least(1), default=32, help="Workload iterations in the live recording (default: 32)")
+    trace.set_defaults(run=run_trace)
+
+    timeline = commands.add_parser("timeline", help="Write every GPU core's timeline for an existing .gputrace or replay stream")
+    timeline.add_argument("source", type=Path, help="A .gputrace (replayed first unless it embeds a replay) or a .gpuprofiler_raw directory")
+    add_output(timeline)
+    add_xcode(timeline)
+    add_replay_mode(timeline, state="high", execution="overlapping")
+    add_sampling(timeline)
+    add_gpu_stage(timeline)
+    timeline.set_defaults(run=run_timeline)
+
+    analyze = commands.add_parser("analyze", help="Finish a trace or timeline that ran with --gpu-only (uses no GPU)")
+    analyze.add_argument("directory", type=Path, help="Output directory of the --gpu-only run")
+    add_xcode(analyze)
+    add_sampling(analyze)
+    analyze.set_defaults(run=run_analyze)
+
+    record = commands.add_parser("record", help="Record Metal System Trace for a command")
+    add_output(record)
+    add_xcode(record)
+    add_recording_limit(record)
+    record.add_argument("--counters", action="store_true",
+                        help="Record the GPU hardware counters and the Shader Timeline (a patched copy of Xcode's template), "
+                             "and write the live kernel intervals as Perfetto tracks")
+    record.add_argument("command", nargs=argparse.REMAINDER, help="Command and its arguments, preceded by --")
+    record.set_defaults(run=run_record)
+
+    args = parser.parse_args(argv)
+    try:
+        args.run(args)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"{parser.prog}: {error}\n")
+    except KeyboardInterrupt:
+        parser.exit(130, f"{parser.prog}: interrupted\n")
+
+
+if __name__ == "__main__":
+    main()
